@@ -273,6 +273,13 @@ public final class TerminalEmulator {
 
     private static final String LOG_TAG = "TerminalEmulator";
 
+    /** Buffer for accumulating APC (Application Program Command) sequence data. */
+    private final StringBuilder mApcArgs = new StringBuilder();
+    private static final int MAX_APC_STRING_LENGTH = 4 * 1024 * 1024; // 4 MB of base64 text
+
+    /** Kitty graphics protocol handler. */
+    private final KittyGraphicsProtocol mKittyGraphics = new KittyGraphicsProtocol();
+
     private boolean isDecsetInternalBitSet(int bit) {
         return (mCurrentDecSetFlags & bit) != 0;
     }
@@ -350,6 +357,23 @@ public final class TerminalEmulator {
 
     public boolean isAlternateBufferActive() {
         return mScreen == mAltBuffer;
+    }
+
+    public int getCellWidthPixels() {
+        return mCellWidthPixels;
+    }
+
+    public int getCellHeightPixels() {
+        return mCellHeightPixels;
+    }
+
+    /** Write a response string back to the shell process. */
+    void writeResponse(String response) {
+        mSession.write(response);
+    }
+
+    public KittyGraphicsProtocol getKittyGraphics() {
+        return mKittyGraphics;
     }
 
     private int getTerminalTranscriptRows(Integer transcriptRows) {
@@ -1043,22 +1067,41 @@ public final class TerminalEmulator {
     private void doApc(int b) {
         if (b == 27) {
             continueSequence(ESC_APC_ESCAPE);
+        } else if (b == 7) {
+            // BEL also terminates APC (used by Kitty graphics protocol)
+            processApcContent();
+            finishSequence();
+        } else {
+            if (mApcArgs.length() < MAX_APC_STRING_LENGTH) {
+                mApcArgs.appendCodePoint(b);
+            }
+            continueSequence(ESC_APC);
         }
-        // Eat APC sequences silently for now.
     }
 
     /**
-     * When in {@link #ESC_APC} (APC, Application Program Command) sequence.
+     * When in {@link #ESC_APC_ESCAPE} state after ESC inside APC sequence.
      */
     private void doApcEscape(int b) {
         if (b == '\\') {
             // A String Terminator (ST), ending the APC escape sequence.
+            processApcContent();
             finishSequence();
         } else {
             // The Escape character was not the start of a String Terminator (ST),
             // but instead just data inside of the APC escape sequence.
+            mApcArgs.appendCodePoint(27); // put back the ESC
+            mApcArgs.appendCodePoint(b);
             continueSequence(ESC_APC);
         }
+    }
+
+    /** Process accumulated APC content. Dispatches to Kitty graphics protocol if applicable. */
+    private void processApcContent() {
+        if (mApcArgs.length() > 0 && mApcArgs.charAt(0) == 'G') {
+            mKittyGraphics.processCommand(mApcArgs.substring(1), this);
+        }
+        mApcArgs.setLength(0);
     }
 
     private int nextTabStop(int numTabs) {
@@ -1254,12 +1297,16 @@ public final class TerminalEmulator {
                 TerminalBuffer newScreen = setting ? mAltBuffer : mMainBuffer;
                 if (newScreen != mScreen) {
                     boolean resized = !(newScreen.mColumns == mColumns && newScreen.mScreenRows == mRows);
-                    if (setting) saveCursor();
+                    if (setting) {
+                        saveCursor();
+                        mKittyGraphics.saveState();
+                    }
                     mScreen = newScreen;
                     if (!setting) {
                         int col = mSavedStateMain.mSavedCursorCol;
                         int row = mSavedStateMain.mSavedCursorRow;
                         restoreCursor();
+                        mKittyGraphics.restoreState();
                         if (resized) {
                             // Restore cursor position _not_ clipped to current screen (let resizeScreen() handle that):
                             mCursorCol = col;
@@ -1489,6 +1536,7 @@ public final class TerminalEmulator {
                 setDecsetinternalBit(DECSET_BIT_APPLICATION_KEYPAD, false);
                 break;
             case '_': // APC - Application Program Command.
+                mApcArgs.setLength(0);
                 continueSequence(ESC_APC);
                 break;
             default:
@@ -1674,6 +1722,9 @@ public final class TerminalEmulator {
                     final int linesToScroll = Math.min(linesBetweenTopAndBottomMargins, linesToScrollArg);
                     mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, linesBetweenTopAndBottomMargins - linesToScroll, mLeftMargin, mTopMargin + linesToScroll);
                     blockClear(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, linesToScroll);
+                    if (mTopMargin == 0 && mLeftMargin == 0 && mRightMargin == mColumns) {
+                        mKittyGraphics.onScrollDown(linesToScroll, mRows);
+                    }
                 } else {
                     // "${CSI}${func};${startx};${starty};${firstrow};${lastrow}T" - initiate highlight mouse tracking.
                     unimplementedSequence(b);
@@ -2205,6 +2256,9 @@ public final class TerminalEmulator {
 
     private void scrollDownOneLine() {
         mScrollCounter++;
+        if (mTopMargin == 0 && mLeftMargin == 0 && mRightMargin == mColumns) {
+            mKittyGraphics.onScrollUp(1);
+        }
         long currentStyle = getStyle();
         if (mLeftMargin != 0 || mRightMargin != mColumns) {
             // Horizontal margin: Do not put anything into scroll history, just non-margin part of screen up.
@@ -2511,7 +2565,7 @@ public final class TerminalEmulator {
     }
 
     /** TODO: Better name, distinguished from {@link #setCursorPosition(int, int)} by not regarding origin mode. */
-    private void setCursorRowCol(int row, int col) {
+    void setCursorRowCol(int row, int col) {
         mCursorRow = Math.max(0, Math.min(row, mRows - 1));
         mCursorCol = Math.max(0, Math.min(col, mColumns - 1));
         mAboutToAutoWrap = false;
@@ -2565,6 +2619,7 @@ public final class TerminalEmulator {
 
         mColors.reset();
         mSession.onColorsChanged();
+        mKittyGraphics.reset();
     }
 
     public String getSelectedText(int x1, int y1, int x2, int y2) {

@@ -5,11 +5,14 @@ import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 
+import com.termux.terminal.KittyImagePlacement;
 import com.termux.terminal.TerminalBuffer;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalRow;
 import com.termux.terminal.TextStyle;
 import com.termux.terminal.WcWidth;
+
+import java.util.List;
 
 /**
  * Renderer of a {@link TerminalEmulator} into a {@link Canvas}.
@@ -21,6 +24,7 @@ public final class TerminalRenderer {
     final int mTextSize;
     final Typeface mTypeface;
     private final Paint mTextPaint = new Paint();
+    private KittyImageRenderer mImageRenderer;
 
     /** The width of a single mono spaced character obtained by {@link Paint#measureText(String)} on a single 'X'. */
     final float mFontWidth;
@@ -69,6 +73,13 @@ public final class TerminalRenderer {
         if (reverseVideo)
             canvas.drawColor(palette[TextStyle.COLOR_INDEX_FOREGROUND], PorterDuff.Mode.SRC);
 
+        // Pre-fetch placement snapshot once for overlay, virtual placement, and above-text rendering
+        List<KittyImagePlacement> placementsSnapshot = null;
+        if (mImageRenderer != null) {
+            placementsSnapshot = mImageRenderer.beginFrame(mEmulator);
+            mImageRenderer.renderBehindText(mEmulator, canvas, placementsSnapshot, topRow, endRow, mFontWidth, mFontLineSpacing, mFontLineSpacingAndAscent);
+        }
+
         float heightOffset = mFontLineSpacingAndAscent;
         for (int row = topRow; row < endRow; row++) {
             heightOffset += mFontLineSpacing;
@@ -102,6 +113,39 @@ public final class TerminalRenderer {
                 final boolean insideCursor = (cursorX == column || (codePointWcWidth == 2 && cursorX == column + 1));
                 final boolean insideSelection = column >= selx1 && column <= selx2;
                 final long style = lineObject.getStyle(column);
+
+                // Kitty virtual placement: U+10EEEE placeholder character
+                if (mImageRenderer != null && placementsSnapshot != null && KittyImageRenderer.isPlaceholderChar(codePoint)) {
+                    // Flush any pending text run before drawing the image cell
+                    if (lastRunStartColumn >= 0 && column > lastRunStartColumn) {
+                        final int columnWidthSinceLastRun = column - lastRunStartColumn;
+                        final int charsSinceLastRun = currentCharIndex - lastRunStartIndex;
+                        int cursorColor = lastRunInsideCursor ? mEmulator.mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR] : 0;
+                        boolean invertCursorTextColor = lastRunInsideCursor && cursorShape == TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK;
+                        drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun,
+                            lastRunStartIndex, charsSinceLastRun, measuredWidthForRun,
+                            cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection);
+                    }
+                    // Render the image cell
+                    float cellX = column * mFontWidth;
+                    mImageRenderer.renderVirtualPlacementCell(mEmulator, canvas, placementsSnapshot, style,
+                        line, currentCharIndex, charsUsedInLine,
+                        cellX, heightOffset, mFontWidth, mFontLineSpacing, column);
+                    // Advance past this cell and reset the run
+                    column += codePointWcWidth;
+                    currentCharIndex += charsForCodePoint;
+                    while (currentCharIndex < charsUsedInLine && WcWidth.width(line, currentCharIndex) <= 0) {
+                        currentCharIndex += Character.isHighSurrogate(line[currentCharIndex]) ? 2 : 1;
+                    }
+                    measuredWidthForRun = 0.f;
+                    lastRunStartColumn = column;
+                    lastRunStartIndex = currentCharIndex;
+                    lastRunStyle = style;
+                    lastRunInsideCursor = insideCursor;
+                    lastRunInsideSelection = insideSelection;
+                    lastRunFontWidthMismatch = false;
+                    continue;
+                }
 
                 // Check if the measured text width for this code point is not the same as that expected by wcwidth().
                 // This could happen for some fonts which are not truly monospace, or for more exotic characters such as
@@ -153,6 +197,11 @@ public final class TerminalRenderer {
             }
             drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun, lastRunStartIndex, charsSinceLastRun,
                 measuredWidthForRun, cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection);
+        }
+
+        // Render images with non-negative z-index on top of text
+        if (mImageRenderer != null && placementsSnapshot != null) {
+            mImageRenderer.renderAboveText(mEmulator, canvas, placementsSnapshot, topRow, endRow, mFontWidth, mFontLineSpacing, mFontLineSpacingAndAscent);
         }
     }
 
@@ -245,5 +294,13 @@ public final class TerminalRenderer {
 
     public int getFontLineSpacing() {
         return mFontLineSpacing;
+    }
+
+    public void setImageRenderer(KittyImageRenderer imageRenderer) {
+        mImageRenderer = imageRenderer;
+    }
+
+    public KittyImageRenderer getImageRenderer() {
+        return mImageRenderer;
     }
 }

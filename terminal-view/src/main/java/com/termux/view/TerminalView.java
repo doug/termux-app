@@ -40,6 +40,9 @@ import androidx.annotation.RequiresApi;
 import com.termux.terminal.KeyHandler;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
+
+import java.util.HashSet;
+import java.util.Set;
 import com.termux.view.textselection.TextSelectionCursorController;
 
 /** View displaying and interacting with a {@link TerminalSession}. */
@@ -69,6 +72,9 @@ public final class TerminalView extends View {
     /** The top row of text to display. Ranges from -activeTranscriptRows to 0. */
     int mTopRow;
     int[] mDefaultSelectors = new int[]{-1,-1,-1,-1};
+
+    /** Reusable set for animation frame change tracking, to avoid allocation in onDraw. */
+    private final Set<Integer> mAnimationChangedIds = new HashSet<>();
 
     float mScaleFactor = 1.f;
     final GestureAndScaleRecognizer mGestureRecognizer;
@@ -512,12 +518,18 @@ public final class TerminalView extends View {
      * @param textSize the new font size, in density-independent pixels.
      */
     public void setTextSize(int textSize) {
+        KittyImageRenderer imageRenderer = mRenderer != null ? mRenderer.getImageRenderer() : null;
+        if (imageRenderer == null) imageRenderer = new KittyImageRenderer();
         mRenderer = new TerminalRenderer(textSize, mRenderer == null ? Typeface.MONOSPACE : mRenderer.mTypeface);
+        mRenderer.setImageRenderer(imageRenderer);
         updateSize();
     }
 
     public void setTypeface(Typeface newTypeface) {
+        KittyImageRenderer imageRenderer = mRenderer != null ? mRenderer.getImageRenderer() : null;
+        if (imageRenderer == null) imageRenderer = new KittyImageRenderer();
         mRenderer = new TerminalRenderer(mRenderer.mTextSize, newTypeface);
+        mRenderer.setImageRenderer(imageRenderer);
         updateSize();
         invalidate();
     }
@@ -1017,6 +1029,19 @@ public final class TerminalView extends View {
             }
 
             mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+
+            // Advance animation frames based on per-frame gap timing
+            mAnimationChangedIds.clear();
+            long nextDelay = mEmulator.getKittyGraphics().tickAnimations(mAnimationChangedIds);
+            if (!mAnimationChangedIds.isEmpty()) {
+                KittyImageRenderer imageRenderer = mRenderer.getImageRenderer();
+                if (imageRenderer != null) {
+                    for (int id : mAnimationChangedIds) imageRenderer.invalidateImage(id);
+                }
+            }
+            if (nextDelay > 0) {
+                postInvalidateDelayed(nextDelay);
+            }
 
             // render the text selection handles
             renderTextSelection();
